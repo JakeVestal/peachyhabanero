@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Overnight Clearing Desk — Lobby · peachyhabanero</title>
+  <meta name="description" content="Lobby for the Overnight Clearing Desk classroom simulation." />
+  <link rel="stylesheet" href="../style.css" />
+  <link rel="stylesheet" href="overnight.css" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet" />
+  <style>
+    .lobby { max-width: 520px; margin: 40px auto; text-align: center; }
+    .lobby h1 { margin-bottom: 8px; }
+    .option { margin: 28px 0; padding: 20px; border: 1px solid var(--gold-faint); border-radius: 12px; background: rgba(255,255,255,0.02); }
+    .option h2 { margin: 0 0 12px; font-size: 18px; }
+    .join-row { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; }
+    .join-row input { width: 140px; text-transform: uppercase; }
+    .msg { margin-top: 12px; min-height: 1.2em; }
+    .msg.err { color: #ff6b6b; }
+    .msg.ok { color: var(--lime); }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="header-top">
+      <p class="navline">
+        <a href="../index.html">home</a>
+        <a href="../sustainability.html">sustainability</a>
+        <a href="../fiscal-dominance.html">fiscal dominance</a>
+        <a href="../financing.html">financing</a>
+        <a href="../phase.html">phase</a>
+        <a href="../trackers.html">trackers</a>
+        <a href="../data.html">data</a>
+        <a href="overnight-clearing.html" style="color:var(--mag)">overnight desk</a>
+      </p>
+      <a class="gh-badge" href="https://github.com/JakeVestal/peachyhabanero" target="_blank" rel="noopener">GitHub</a>
+    </div>
+  </header>
+
+  <div class="lobby">
+    <h1>THE OVERNIGHT CLEARING DESK</h1>
+    <p class="sub">Classroom simulation of the SOFR market.</p>
+    <p class="small" style="margin-top:6px"><a href="how-to-play.html" style="font-weight:600">How to play →</a> <span class="muted">(bonus rules, zones, firing)</span></p>
+    <p class="sub" style="margin-top:8px"><a href="overnight-background.html" target="_blank" rel="noopener">Why the overnight market matters →</a></p>
+
+    <div class="option">
+      <h2>Host a New Game</h2>
+      <p class="small muted">Creates a session and opens the instructor view.</p>
+      <button class="neon-btn" id="host-btn">Host a New Game</button>
+    </div>
+
+    <div class="option">
+      <h2>Join a Game</h2>
+      <p class="small muted">Enter the session ID shared by your instructor.</p>
+      <div class="join-row">
+        <input id="session-input" class="field" placeholder="SESSION ID" maxlength="6" autocomplete="off" />
+        <button class="neon-btn" id="join-btn">Join</button>
+      </div>
+      <div id="join-msg" class="msg"></div>
+    </div>
+  </div>
+
+  <footer>
+    <p>Classroom tool for FINTECH. Engine by Hanna Boud; site by peachyhabanero. · <a href="stylizations-caveats.html" style="opacity:0.6;font-size:0.85em">stylizations & caveats</a> · <a href="overnight-docs.html" style="opacity:0.6;font-size:0.85em">how it works</a></p>
+  </footer>
+
+  <script type="module">
+    import * as E from "./overnight-engine.js";
+    import { db, ref, get, set, update, configError, explainError } from "./overnight-db.js";
+
+    const hostBtn = document.getElementById("host-btn");
+    const joinBtn = document.getElementById("join-btn");
+    const sessionInput = document.getElementById("session-input");
+    const joinMsg = document.getElementById("join-msg");
+
+    if (configError) {
+      joinMsg.textContent = configError;
+      joinMsg.className = "msg err";
+      hostBtn.disabled = true;
+      joinBtn.disabled = true;
+    }
+
+    function generateId(len, chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789") {
+      let id = "";
+      for (let i = 0; i < len; i++) id += chars[Math.floor(Math.random() * chars.length)];
+      return id;
+    }
+
+    function setJoinMsg(text, isErr = true) {
+      joinMsg.textContent = text;
+      joinMsg.className = "msg " + (isErr ? "err" : "ok");
+    }
+
+    hostBtn.onclick = async () => {
+      if (configError) return;
+      hostBtn.disabled = true;
+      hostBtn.textContent = "Creating…";
+      try {
+        const sessionId = generateId(6);
+        const token = generateId(10);
+        const s = E.newState();
+        s.hostToken = token;
+        await set(ref(db, "sessions/" + sessionId), E.clean(s));
+        location.href = "overnight-clearing-instructor-view.html?session=" + encodeURIComponent(sessionId) + "&token=" + encodeURIComponent(token);
+      } catch (e) {
+        hostBtn.disabled = false;
+        hostBtn.textContent = "Host a New Game";
+        alert(explainError(e));
+      }
+    };
+
+    joinBtn.onclick = async () => {
+      if (configError) return;
+      const sessionId = (sessionInput.value || "").trim().toUpperCase();
+      if (!/^[A-Z0-9]{6}$/.test(sessionId)) {
+        setJoinMsg("Enter a 6-character session ID.");
+        return;
+      }
+      joinBtn.disabled = true;
+      setJoinMsg("Checking…", false);
+      try {
+        const snap = await get(ref(db, "sessions/" + sessionId));
+        if (!snap.exists()) {
+          setJoinMsg("Session not found. Check the ID with your instructor.");
+          joinBtn.disabled = false;
+          return;
+        }
+        const state = snap.val();
+        const name = prompt("Enter your bank name:");
+        if (!name || !name.trim()) {
+          setJoinMsg("Bank name is required.");
+          joinBtn.disabled = false;
+          return;
+        }
+        const trimmed = name.trim();
+        const taken = state.banks && Object.values(state.banks).some(
+          (b) => (b.name || "").trim().toLowerCase() === trimmed.toLowerCase()
+        );
+        if (taken) {
+          setJoinMsg("That bank name is already taken. Choose a different name.");
+          joinBtn.disabled = false;
+          return;
+        }
+        const stub = "b" + Math.random().toString(36).slice(2, 8);
+        const bank = E.newBank(trimmed);
+        await update(ref(db, "sessions/" + sessionId + "/banks/" + stub), bank);
+        location.href = "bank.html?session=" + encodeURIComponent(sessionId) + "&stub=" + encodeURIComponent(stub);
+      } catch (e) {
+        setJoinMsg(explainError(e));
+        joinBtn.disabled = false;
+      }
+    };
+
+    sessionInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") joinBtn.click();
+    });
+  </script>
+</body>
+</html>
