@@ -1,10 +1,10 @@
 // Unit tests for the Overnight Clearing Desk engine.
-// Run with: node --test tests/engine.test.js
-// (from the repo root, after the yield-curve patches are applied)
+// Run with: node --test site/overnight/tests/engine.test.js
+// (from the repo root)
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import * as E from "../site/overnight-engine.js";
+import * as E from "../overnight-engine.js";
 
 function almost(a, b, eps = 0.02) {
   return Math.abs(a - b) < eps;
