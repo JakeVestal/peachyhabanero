@@ -68,7 +68,8 @@
 
   <script type="module">
     import * as E from "./overnight-engine.js";
-    import { db, ref, get, set, update, configError, explainError } from "./overnight-db.js";
+    import * as UI from "./overnight-ui.js";
+    import { db, ref, get, set, configError, explainError, serverNow } from "./overnight-db.js";
 
     const hostBtn = document.getElementById("host-btn");
     const joinBtn = document.getElementById("join-btn");
@@ -82,10 +83,11 @@
       joinBtn.disabled = true;
     }
 
+    // Session IDs and host tokens use the browser's cryptographic RNG
+    // (no look-alike characters such as 0/O or 1/I).
     function generateId(len, chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789") {
-      let id = "";
-      for (let i = 0; i < len; i++) id += chars[Math.floor(Math.random() * chars.length)];
-      return id;
+      const bytes = crypto.getRandomValues(new Uint8Array(len));
+      return Array.from(bytes, (x) => chars[x % chars.length]).join("");
     }
 
     function setJoinMsg(text, isErr = true) {
@@ -98,9 +100,14 @@
       hostBtn.disabled = true;
       hostBtn.textContent = "Creating…";
       try {
-        const sessionId = generateId(6);
-        const token = generateId(10);
-        const s = E.newState();
+        let sessionId = generateId(6);
+        while ((await get(ref(db, "sessions/" + sessionId))).exists()) sessionId = generateId(6);
+        const token = generateId(16);
+        // Start on the latest Treasury par curve from the site's nightly data
+        // (falls back to the engine's default curve if it can't be loaded).
+        const published = await UI.fetchPublishedCurve();
+        const s = E.newState(serverNow(), published?.curve);
+        s.curveAsOf = published?.date ?? null;
         s.hostToken = token;
         await set(ref(db, "sessions/" + sessionId), E.clean(s));
         location.href = "overnight-clearing-instructor-view.html?session=" + encodeURIComponent(sessionId) + "&token=" + encodeURIComponent(token);
@@ -127,7 +134,7 @@
           joinBtn.disabled = false;
           return;
         }
-        const state = snap.val();
+        const state = E.normalize(snap.val());
         const name = prompt("Enter your bank name:");
         if (!name || !name.trim()) {
           setJoinMsg("Bank name is required.");
@@ -135,7 +142,7 @@
           return;
         }
         const trimmed = name.trim();
-        const taken = state.banks && Object.values(state.banks).some(
+        const taken = Object.values(state.banks).some(
           (b) => (b.name || "").trim().toLowerCase() === trimmed.toLowerCase()
         );
         if (taken) {
@@ -144,8 +151,11 @@
           return;
         }
         const stub = "b" + Math.random().toString(36).slice(2, 8);
-        const bank = E.newBank(trimmed);
-        await update(ref(db, "sessions/" + sessionId + "/banks/" + stub), bank);
+        // Bought at par on the session's current curve, with the instructor's
+        // target parameters. If the trading day is already running, the host
+        // gives this bank a cash-flow plan for the rest of the day.
+        const bank = E.newBank(trimmed, serverNow(), Math.random, state.gameParams, state.curve);
+        await set(ref(db, "sessions/" + sessionId + "/banks/" + stub), E.clean(bank));
         location.href = "bank.html?session=" + encodeURIComponent(sessionId) + "&stub=" + encodeURIComponent(stub);
       } catch (e) {
         setJoinMsg(explainError(e));

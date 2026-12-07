@@ -141,7 +141,7 @@
       </div>
       <div id="curve-2d" style="height:280px;margin-top:12px"></div>
       <div id="curve-3d" style="height:380px;margin-top:8px"></div>
-      <p class="small muted">2-D is today’s curve. 3-D surface accumulates one curve per finished day.</p>
+      <p class="small muted">2-D is today’s curve. 3-D surface accumulates one curve per finished day. <span id="curve-source"></span></p>
     </div>
 
     <div class="row">
@@ -223,11 +223,15 @@
   </footer>
 
   <script type="module">
+    // Instructor page = the HOST. It is the only client that runs the game:
+    // it matches orders, advances the clock and applies cash flows, closes and
+    // advances days. Students only write their own orders. See README.md.
     import * as E from "./overnight-engine.js";
     import * as UI from "./overnight-ui.js";
-    import { db, ref, onValue, get, set, update, push, remove, onDisconnect, configError, explainError } from "./overnight-db.js";
+    import { db, ref, onValue, get, update, remove, configError, explainError, serverNow } from "./overnight-db.js";
 
-    const statusEl = document.getElementById("status");
+    const $ = (id) => document.getElementById(id);
+    const statusEl = $("status");
     const setStatus = (msg, cls = "") => { statusEl.className = "status-bar " + cls; statusEl.textContent = msg; };
 
     if (configError) {
@@ -236,1031 +240,541 @@
     }
 
     const params = new URLSearchParams(location.search);
-    let sessionId = params.get("session") || null;
+    const sessionId = params.get("session") || null;
     const token = params.get("token") || null;
-    let state = null;
-    let authorized = false;
+    const sessRef = sessionId ? ref(db, "sessions/" + sessionId) : null;
+    const tabId = Math.random().toString(36).slice(2, 10);
+    let state = null;      // normalized session state (what the engine works on)
+    let lastRaw = null;    // the session exactly as last read from Firebase
+    let lastError = null;
 
-    function generateSessionId() {
-      const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-      let id = "";
-      for (let i = 0; i < 6; i++) id += chars[Math.floor(Math.random() * chars.length)];
-      return id;
+    function deny(msg) {
+      setStatus(msg, "err");
+      document.querySelector(".game-wrap").style.display = "none";
     }
 
+    // ---------------------------------------------------------------- writes
+    // Every host change goes through commit(): mutate the local state with
+    // engine functions, then write ONLY the paths that changed (E.diffPatch
+    // against the last Firebase snapshot). A student's order written at the
+    // same moment lives on a different path and is never overwritten.
+    // Diffing against the raw snapshot also persists normalize()'s fill-ins.
+    function commit(mutate) {
+      if (!state) return Promise.resolve(false);
+      const base = E.clean(state);
+      let result;
+      try { result = mutate(state); }
+      catch (e) { state = E.normalize(base); showError(e.message); return Promise.resolve(false); }
+      const patch = E.diffPatch(lastRaw || {}, E.clean(state));
+      if (!Object.keys(patch).length) { render(); return Promise.resolve(result); }
+      return update(sessRef, patch).then(() => result, (e) => { showError(explainError(e)); return false; });
+    }
+
+    function showError(msg) {
+      lastError = msg;
+      setStatus(msg, "err");
+      setTimeout(() => { if (lastError === msg) { lastError = null; render(); } }, 8000);
+    }
+
+    // Wire a button. While its write is in flight further clicks are ignored,
+    // so a double-click cannot, say, advance two days.
+    function action(id, fn) {
+      const el = $(id);
+      el.addEventListener("click", async () => {
+        if (el.dataset.busy || !state) return;
+        el.dataset.busy = "1";
+        try { await fn(); } finally { delete el.dataset.busy; }
+      });
+    }
+
+    // ---------------------------------------------------------------- host lease
+    // Only one open instructor tab may run the clock and matching, or cash
+    // flows could be applied twice. The tab holding hostLease renews it every
+    // 10 s; another tab takes over if it goes stale (tab closed) for 30 s.
+    // Buttons work in every tab.
+    const LEASE_RENEW_MS = 10000, LEASE_STALE_MS = 30000;
+    const isLeader = () => state?.hostLease?.id === tabId;
+    function renewLease() {
+      if (!state) return;
+      const l = state.hostLease, now = serverNow();
+      if (!l || l.id === tabId || now - (l.ts || 0) > LEASE_STALE_MS) {
+        update(sessRef, { hostLease: { id: tabId, ts: now } }).catch((e) => showError(explainError(e)));
+      }
+    }
+
+    // ---------------------------------------------------------------- start
     async function start() {
-      if (!sessionId || !token) {
-        setStatus("Instructor access only.", "err");
-        document.querySelector(".game-wrap").style.display = "none";
-        return;
-      }
-      document.getElementById("session-code").textContent = sessionId;
-
-      const sessRef = ref(db, "sessions/" + sessionId);
-      // First verify the token before setting up the live listener and controls.
+      if (!sessionId || !token) return deny("Instructor access only.");
+      $("session-code").textContent = sessionId;
       const snap = await get(sessRef);
-      if (!snap.exists()) {
-        setStatus("Session not found.", "err");
-        document.querySelector(".game-wrap").style.display = "none";
-        return;
-      }
-      const raw = snap.val();
-      if (raw.hostToken !== token) {
-        setStatus("Instructor access only.", "err");
-        document.querySelector(".game-wrap").style.display = "none";
-        return;
-      }
-      authorized = true;
+      if (!snap.exists()) return deny("Session not found.");
+      if (snap.val().hostToken !== token) return deny("Instructor access only.");
 
-      onValue(sessRef, (snap) => {
-        if (!snap.exists()) { setStatus("Session not found.", "err"); return; }
-        state = E.normalize(snap.val());
-        // Re-check token on every update in case it was altered (defense in depth).
-        if (state.hostToken !== token) {
-          setStatus("Instructor access only.", "err");
-          document.querySelector(".game-wrap").style.display = "none";
-          return;
-        }
-        // Host is the matcher. A cross is filled from a local copy and written
-        // back as a partial update, so a concurrent new order is not clobbered.
-        if (state.phase === "trading" && E.hasCross(state)) {
-          matchDirty = true;
-          pumpMatches();
-        }
+      onValue(sessRef, (s) => {
+        if (!s.exists()) return deny("Session not found (it may have been ended).");
+        lastRaw = s.val();
+        state = E.normalize(lastRaw);
+        if (state.hostToken !== token) return deny("Instructor access only.");
         render();
-        setStatus("Session " + sessionId + " active. Host owns the game.");
-      }, (err) => setStatus(explainError(err), "err"));
+        scheduleHostWork();
+      }, (err) => showError(explainError(err)));
 
-      // presence
-      const connRef = push(ref(db, "sessions/" + sessionId + "/hostConnections"));
-      onDisconnect(connRef).remove();
-      set(connRef, { ts: Date.now() });
+      renewLease();
+      let lastRenew = Date.now();
+      startPulse(() => {
+        pumpTimers();
+        if (Date.now() - lastRenew >= LEASE_RENEW_MS) { lastRenew = Date.now(); renewLease(); }
+      }, 250);
+      document.addEventListener("visibilitychange", () => {
+        wakeLockRefused = false;          // the browser may grant it now that the tab is visible
+        if (!document.hidden) pumpTimers();
+        syncWakeLock();
+      });
     }
 
+    // ---------------------------------------------------------------- clock pulse
+    // Browsers throttle timers in background tabs: Chrome runs a hidden tab's
+    // setInterval about once a MINUTE after ~5 minutes, which would stall the
+    // game clock, cash flows and close whenever the instructor switches to
+    // slides. Timers inside a Web Worker are not throttled, so a tiny worker
+    // posts the pulse and the page does the work when the message arrives.
+    function startPulse(fn, ms) {
+      try {
+        const src = `setInterval(() => postMessage(0), ${ms});`;
+        const worker = new Worker(URL.createObjectURL(new Blob([src], { type: "text/javascript" })));
+        worker.onmessage = fn;
+      } catch {
+        setInterval(fn, ms);              // workers unavailable: plain (throttleable) timer
+      }
+    }
+
+    // Keep the screen, and so the laptop, awake while a game is running (an
+    // unattended continuous run must not stop when the display would sleep).
+    // The browser drops the lock when the tab is hidden; it is re-requested
+    // when the tab is visible again.
+    let wakeLock = null, wakeLockPending = false, wakeLockRefused = false;
+    async function syncWakeLock() {
+      const want = !!state && (E.dayRunning(state) || !!state.continuousActive) && !document.hidden;
+      if (want && !wakeLock && !wakeLockPending && !wakeLockRefused && navigator.wakeLock) {
+        wakeLockPending = true;
+        try {
+          wakeLock = await navigator.wakeLock.request("screen");
+          wakeLock.addEventListener("release", () => { wakeLock = null; });
+        } catch {
+          wakeLockRefused = true;         // e.g. not allowed here; retried on the next visibility change
+        } finally {
+          wakeLockPending = false;
+        }
+      } else if (!want && wakeLock) {
+        wakeLock.release().catch(() => {});
+        wakeLock = null;
+      }
+    }
+
+    // Matching and late-joiner plans run right after each state update (leader
+    // only). A microtask, not a timer, so a background tab does not delay it.
+    let workQueued = false;
+    function scheduleHostWork() {
+      if (workQueued) return;
+      workQueued = true;
+      queueMicrotask(() => { workQueued = false; hostWork(); });
+    }
+    function hostWork() {
+      if (!state || !isLeader()) return;
+      if (E.dayRunning(state) && Object.keys(state.banks).some((stub) => !state.reservePlans[stub])) {
+        commit((s) => E.ensureReservePlans(s));
+      }
+      if (E.dayRunning(state) && E.hasCross(state)) {
+        commit((s) => E.matchOrders(s, serverNow()));
+      }
+    }
+
+    // The clock: ticks, cash flows, auto-close, continuous-mode transitions.
+    function pumpTimers() {
+      if (!state) return;
+      const now = serverNow();
+      updateCountdown(now);
+      if (!isLeader()) return;
+      if (state.continuousActive && state.afterHoursEnd && now >= state.afterHoursEnd) {
+        commit((s) => E.startNextContinuousDay(s, now));
+        return;
+      }
+      if (!E.dayRunning(state) || state.timerPaused) return;
+      const tick = E.tickAt(state, now);
+      if (tick !== state.tick) commit((s) => E.applyCashFlows(s, tick, now));
+      if (state.timerEnd && now >= state.timerEnd) {
+        if (state.continuousActive && state.gameMode === "continuous") {
+          commit((s) => { syncParamsFromControls(s); return E.finishContinuousDay(s, now); });
+        } else {
+          commit((s) => E.closeDay(s, "timer", now));
+        }
+      }
+    }
+
+    // ---------------------------------------------------------------- render
     function render() {
       if (!state) return;
-      document.getElementById("day").textContent = state.day;
-      document.getElementById("sofr").textContent = state.sofr != null ? state.sofr.toFixed(2) + "%" : "—";
+      syncWakeLock();
+      $("day").textContent = state.day;
+      $("sofr").textContent = state.sofr != null ? state.sofr.toFixed(2) + "%" : "—";
 
-      // Disable "Add Bank" while a trading day is actively running.
-      const addBtn = document.getElementById("add-bank");
-      const addInput = document.getElementById("bank-name");
-      const tradingActive = state.phase === "trading" && state.timerDurationMs != null;
-      if (addBtn) {
-        addBtn.disabled = tradingActive;
-        addBtn.style.opacity = tradingActive ? "0.45" : "";
-        addBtn.title = tradingActive
-          ? "Cannot add banks while a trading day is in progress. Wait until the market is closed."
-          : "";
-      }
-      if (addInput) addInput.disabled = tradingActive;
+      // No adding banks from this page while a trading day's clock is running.
+      const running = E.dayRunning(state);
+      const addBtn = $("add-bank");
+      addBtn.disabled = running;
+      addBtn.style.opacity = running ? "0.45" : "";
+      addBtn.title = running ? "Cannot add banks while a trading day is in progress. Wait until the market is closed." : "";
+      $("bank-name").disabled = running;
 
-      const corridor = document.getElementById("corridor-display");
-      if (corridor) corridor.textContent = `Current: IORB ${state.rates.iorb.toFixed(2)}% · SRF ${state.rates.srf.toFixed(2)}%`;
-      // Keep the corridor inputs in sync unless the instructor is typing in one.
-      const iorbEl = document.getElementById("iorb");
-      const srfEl = document.getElementById("srf");
-      if (iorbEl && document.activeElement !== iorbEl) iorbEl.value = state.rates.iorb;
-      if (srfEl && document.activeElement !== srfEl) srfEl.value = state.rates.srf;
+      $("corridor-display").textContent = `Current: IORB ${state.rates.iorb.toFixed(2)}% · SRF ${state.rates.srf.toFixed(2)}%`;
+      syncInput("iorb", state.rates.iorb);
+      syncInput("srf", state.rates.srf);
 
-      const closedEl = document.getElementById("closed-banner");
-      if (state.phase === "closed") {
-        closedEl.style.display = "block";
-        closedEl.textContent = state.closedBy === "timer" ? "Market closed — time’s up" : "Market closed";
-      } else {
-        closedEl.style.display = "none";
-      }
+      const closedEl = $("closed-banner");
+      closedEl.style.display = E.dayRunning(state) ? "none" : "block";
+      closedEl.textContent = state.phase === "trading"
+        ? "Pre-open: students can trade once you click Start Trading"
+        : state.closedBy === "timer" ? "Market closed — time’s up" : "Market closed";
 
-      const sh = document.getElementById("shock-banner");
-      if (state.shock) {
-        sh.style.display = "block";
-        let dist = "";
-        if (state.shock.perBank && Object.keys(state.shock.perBank).length) {
-          const bits = Object.entries(state.shock.perBank).map(([stub, amt]) => {
-            const name = state.banks[stub]?.name || stub;
-            const sign = amt > 0 ? "+" : "";
-            return `${UI.esc(name)}: ${sign}${amt}B`;
-          });
-          dist = `<div class="small" style="margin-top:6px;opacity:0.9">${bits.join(" · ")}</div>`;
-        }
-        const note = state.shock.note ? `<div class="small muted" style="margin-top:4px">${UI.esc(state.shock.note)}</div>` : "";
-        sh.innerHTML = `<strong>${UI.esc(state.shock.title)}</strong> — ${UI.esc(state.shock.text)}${note}${dist}`;
-      } else {
-        sh.style.display = "none";
-      }
+      const sh = $("shock-banner");
+      sh.style.display = state.shock ? "block" : "none";
+      sh.innerHTML = UI.shockBannerHTML(state);
 
-      document.getElementById("sofr-history").innerHTML = UI.marketTableHTML(UI.historyRows(state, { live: true }));
-      syncCurveInputs();
-      drawCurvePlots();
+      $("sofr-history").innerHTML = UI.marketTableHTML(UI.historyRows(state, { live: true }));
+      for (const t of UI.PLOT_TENORS) syncInput("yc-" + t, state.curve[t]);
+      UI.drawCurvePlots(state, $("curve-2d"), $("curve-3d"));
+      $("curve-source").textContent = state.curveAsOf
+        ? `The game started on the Treasury par yield curve of ${state.curveAsOf}.`
+        : "The game started on the built-in default curve (the published Treasury curve was not available).";
 
-      const banksEl = document.getElementById("banks");
-      const editingBank = banksEl && (banksEl.contains(document.activeElement) || banksEl.querySelector(".bs-edit-box[data-frozen]"));
-      if (!editingBank) {
-        banksEl.innerHTML = Object.entries(state.banks).map(([stub, b]) => {
-          const ov = state.day > 1 ? UI.overnightResultsHTML(state, stub, state.day - 1) : "";
-          const base = location.origin + location.pathname.substring(0, location.pathname.lastIndexOf("/") + 1);
-          const url = base + "bank.html?session=" + encodeURIComponent(sessionId) + "&stub=" + encodeURIComponent(stub);
-          const plan = state.reservePlans && state.reservePlans[stub];
-          const target = E.calculateTargetReserveBalance(b, state.gameParams || {});
-          const gap = (b.cash || 0) - target;
-          const gapCls = gap >= 0 ? "pos" : "neg";
-          const gapLabel = gap >= 0 ? "Surplus vs target" : "Shortfall vs target";
-          const gapBanner = `<div class="gap-indicator ${gapCls}" style="margin:8px 0;padding:8px;border-radius:6px;font-weight:600;text-align:center;background:${gap>=0?"rgba(0,180,80,.12)":"rgba(220,50,50,.12)"};color:${gap>=0?"#0a0":"#c00"}">${gapLabel}: ${gap>=0?"+":""}${gap.toFixed(2)}B · Target ${target.toFixed(2)}B</div>`;
-          const net = plan ? (plan.assignedNetCashFlow || 0) : 0;
-          const netCls = net >= 0 ? "pos" : "neg";
-          const netBanner = `<div class="small" style="margin:4px 0;color:${net>=0?"#0a0":"#c00"}">Assigned net cash flow: <strong>${net>=0?"+":""}${net.toFixed(2)}B</strong></div>`;
-          // Planned end-of-day surplus/shortfall vs target if the bank does nothing
-          const planTarget = plan && typeof plan.target === "number" ? plan.target : target;
-          const planned = E.r6((b.cash || 0) + net - planTarget);
-          const plannedLabel = planned >= 0 ? "Planned surplus vs target" : "Planned shortfall vs target";
-          const plannedBanner = `<div class="small" style="margin:4px 0;color:${planned>=0?"#0a0":"#c00"}">${plannedLabel}: <strong>${planned>=0?"+":""}${planned.toFixed(2)}B</strong></div>`;
-          let bs = UI.balanceSheetHTML(state, stub);
-          // Make the printed numbers themselves editable
-          const fields = [
-            ["floatingAssets", "Floating"],
-            ["treasuries", "Treasuries"],
-            ["repoLent", "Reverse repo"],
-            ["cash", "Current reserve balance"],
-            ["stickyDep", "Sticky deposits"],
-            ["volatile", "Volatile ST"],
-            ["repoBorrowed", "Repo borrowings"],
-            ["equity", "Equity"]
-          ];
-          fields.forEach(([field, label]) => {
-            const val = Number(b[field] || 0);
-            // Replace the numeric cell that follows the label
-            const re = new RegExp(`(<td[^>]*>[^<]*${label}[^<]*</td>\s*<td[^>]*class="num[^"]*"[^>]*>)([^<]+)(</td>)`, "i");
-            bs = bs.replace(re, `$1<span class="bs-live-edit" contenteditable="true" data-stub="${stub}" data-field="${field}" data-orig="${val}">${val.toFixed(2)}</span>$3`);
-          });
-          const actions = `<div class="bs-actions" data-stub="${stub}" style="display:none;margin-top:8px"><button class="neon-btn bs-write" data-stub="${stub}">Write</button> <button class="neon-btn bs-cancel" data-stub="${stub}">Cancel</button></div>`;
-          return `<div class="bank-card" data-stub="${stub}"><h3><a href="${url}" target="_blank" rel="noopener">${UI.esc(b.name)}</a></h3>${gapBanner}${netBanner}${plannedBanner}${bs}${actions}${ov}</div>`;
-        }).join("") || "<em class='muted'>No banks yet.</em>";
-      }
+      renderBankCards();
+      $("book").innerHTML = UI.orderBookHTML(state);
+      $("tape").innerHTML = E.tradesForDay(state).slice(-20).reverse().map(UI.tapeLine).join("") || "<em class='muted'>No trades yet.</em>";
+      renderLinks();
 
-      // Freeze-on-edit for balance inputs
-      document.querySelectorAll(".bs-live-edit").forEach(span => {
-        if (span._wired) return;
-        span._wired = true;
-        span.addEventListener("input", () => {
-          const card = span.closest(".bank-card");
-          if (!card) return;
-          card.dataset.frozen = "1";
-          const actions = card.querySelector(".bs-actions");
-          if (actions) actions.style.display = "block";
-        });
-        span.addEventListener("keydown", (e) => {
-          if (e.key === "Enter") { e.preventDefault(); span.blur(); }
-        });
-      });
-      document.querySelectorAll(".bs-edit").forEach(inp => {
-        if (inp._wired) return;
-        inp._wired = true;
-        inp.addEventListener("input", () => {
-          const box = inp.closest(".bs-edit-box");
-          if (!box) return;
-          box.dataset.frozen = "1";
-          const actions = box.querySelector(".bs-actions");
-          if (actions) actions.style.display = "block";
-        });
-      });
-      document.querySelectorAll(".bs-write").forEach(btn => {
-        if (btn._wired) return;
-        btn._wired = true;
-        btn.addEventListener("click", async () => {
-          const stub = btn.dataset.stub;
-          const box = btn.closest(".bs-edit-box");
-          if (!box || !state.banks[stub]) return;
-          const card = btn.closest(".bank-card");
-          if (card) {
-            card.querySelectorAll(".bs-live-edit").forEach(span => {
-              const field = span.dataset.field;
-              const val = parseFloat(span.textContent.replace(/[^0-9.-]/g, ""));
-              if (isFinite(val)) state.banks[stub][field] = E.r6(val);
-            });
-          }
-          box.querySelectorAll(".bs-edit").forEach(inp => {
-            const field = inp.dataset.field;
-            const val = parseFloat(inp.value);
-            if (isFinite(val)) state.banks[stub][field] = E.r6(val);
-          });
-          delete box.dataset.frozen;
-          box.querySelector(".bs-actions").style.display = "none";
-          await writeState();
-        });
-      });
-      document.querySelectorAll(".bs-cancel").forEach(btn => {
-        if (btn._wired) return;
-        btn._wired = true;
-        btn.addEventListener("click", () => {
-          const box = btn.closest(".bs-edit-box");
-          if (!box) return;
-          delete box.dataset.frozen;
-          box.querySelector(".bs-actions").style.display = "none";
-          // Force re-render on next state tick
-          banksEl.innerHTML = "";
-        });
-      });
-
-      document.getElementById("book").innerHTML = UI.orderBookHTML(state);
-      const trades = E.tradesForDay(state);
-      document.getElementById("tape").innerHTML = trades.slice(-20).reverse().map(UI.tapeLine).join("") || "<em class='muted'>No trades yet.</em>";
-
-      const linksEl = document.getElementById("links");
-      linksEl.innerHTML = Object.entries(state.banks).map(([stub, b]) => {
-        const base = location.origin + location.pathname.substring(0, location.pathname.lastIndexOf("/") + 1);
-        const url = base + "bank.html?session=" + encodeURIComponent(sessionId) + "&stub=" + encodeURIComponent(stub);
-        return `<div class="row"><a href="${url}" target="_blank" rel="noopener">${UI.esc(b.name)}</a> <input class="field" value="${url}" readonly style="flex:1"> <button class="neon-btn" onclick="navigator.clipboard.writeText('${url}')">Copy</button></div>`;
-      }).join("");
-
-      updateCountdown();
+      updateCountdown(serverNow());
       syncControlsFromState();
       updatePlanIndicators();
-      if (typeof updateModeUI === "function") updateModeUI();
+      updateModeUI();
+      if (!lastError) {
+        setStatus(isLeader()
+          ? "Session " + sessionId + " active. This tab runs the game clock and matching."
+          : "Session " + sessionId + " active. Another instructor tab is running the clock and matching; controls here still work.",
+          isLeader() ? "" : "warn");
+      }
     }
+
+    // Keep an input in step with state unless the instructor is typing in it.
+    function syncInput(id, val) {
+      const el = $(id);
+      if (el && document.activeElement !== el && val != null) el.value = val;
+    }
+
+    function bankUrl(stub) {
+      const base = location.origin + location.pathname.substring(0, location.pathname.lastIndexOf("/") + 1);
+      return base + "bank.html?session=" + encodeURIComponent(sessionId) + "&stub=" + encodeURIComponent(stub);
+    }
+
+    // Bank cards. Values are editable in place; typing freezes the cards (no
+    // live refresh) until Write or Cancel.
+    function renderBankCards() {
+      const banksEl = $("banks");
+      const editing = banksEl.querySelector(".bank-card[data-frozen]")
+        || (document.activeElement && document.activeElement.classList.contains("bs-live-edit"));
+      if (editing) return;
+      banksEl.innerHTML = Object.entries(state.banks).map(([stub, b]) => {
+        const plan = state.reservePlans[stub];
+        const net = plan ? plan.assignedNetCashFlow || 0 : 0;
+        const planned = E.plannedGap(state, stub);
+        const colour = (x) => (x >= 0 ? "pos" : "neg");
+        const fired = b.fired
+          ? `<div class="fired-banner">FIRED <button class="neon-btn bs-reinstate" data-stub="${UI.esc(stub)}">Reinstate</button></div>`
+          : "";
+        return `<div class="bank-card" data-stub="${UI.esc(stub)}">
+          <h3><a href="${UI.esc(bankUrl(stub))}" target="_blank" rel="noopener">${UI.esc(b.name)}</a>${b.zone ? ` <span class="zone-badge zone-${UI.esc(b.zone)}">${UI.esc(b.zone)}</span>` : ""}</h3>
+          ${fired}
+          ${UI.gapBannerHTML(state, stub)}
+          <div class="small plan-line ${colour(net)}">Assigned net cash flow: <strong>${UI.fmtSignedB(net)}</strong></div>
+          <div class="small plan-line ${colour(planned)}">Planned ${planned >= 0 ? "surplus" : "shortfall"} vs target: <strong>${UI.fmtSignedB(planned)}</strong></div>
+          ${UI.balanceSheetHTML(state, stub, { editable: true })}
+          <div class="bs-actions" style="display:none;margin-top:8px"><button class="neon-btn bs-write">Write</button> <button class="neon-btn bs-cancel">Cancel</button></div>
+          ${state.day > 1 ? UI.overnightResultsHTML(state, stub, state.day - 1) : ""}
+        </div>`;
+      }).join("") || "<em class='muted'>No banks yet.</em>";
+    }
+
+    $("banks").addEventListener("input", (e) => {
+      const card = e.target.closest(".bs-live-edit") && e.target.closest(".bank-card");
+      if (!card) return;
+      card.dataset.frozen = "1";
+      card.querySelector(".bs-actions").style.display = "block";
+    });
+    $("banks").addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && e.target.classList.contains("bs-live-edit")) { e.preventDefault(); e.target.blur(); }
+    });
+    $("banks").addEventListener("click", (e) => {
+      const card = e.target.closest(".bank-card");
+      if (!card || !state) return;
+      const stub = card.dataset.stub;
+      if (e.target.classList.contains("bs-write")) {
+        const edits = [...card.querySelectorAll(".bs-live-edit")].map((span) => [span.dataset.field, parseFloat(span.textContent.replace(/[^0-9.-]/g, ""))]);
+        delete card.dataset.frozen;
+        commit((s) => {
+          const b = s.banks[stub];
+          if (!b) return;
+          // A value is an edit if it differs from what was shown (the display
+          // rounds to 0.01). Each edit is offset in cash (cash edits in volatile
+          // funding), so apply cash last: the typed cash figure then wins.
+          const before = { ...b };
+          const changed = edits.filter(([field, val]) => Math.abs(val - (before[field] || 0)) >= 0.005)
+            .sort((x, y) => (x[0] === "cash") - (y[0] === "cash"));
+          for (const [field, val] of changed) E.editBankLine(b, field, val, s.curve);
+        });
+      } else if (e.target.classList.contains("bs-cancel")) {
+        delete card.dataset.frozen;
+        render();
+      } else if (e.target.classList.contains("bs-reinstate")) {
+        const b = state.banks[stub];
+        const short = b ? E.r2(E.FIRE_EQUITY_FLOOR - b.equity) : 0;
+        if (short > 0 && !confirm(`Reinstate ${b.name}? Its equity is below ${E.FIRE_EQUITY_FLOOR}, so it will be recapitalized with a $${short.toFixed(2)}B capital injection (equity and cash both rise).`)) return;
+        commit((s) => E.reinstateBank(s, stub));
+      }
+    });
+
+    let linksKey = "";
+    function renderLinks() {
+      const key = JSON.stringify(Object.entries(state.banks).map(([stub, b]) => [stub, b.name]));
+      if (key === linksKey) return;            // don't disturb text the instructor may be selecting
+      linksKey = key;
+      $("links").innerHTML = Object.entries(state.banks).map(([stub, b]) => {
+        const url = UI.esc(bankUrl(stub));
+        return `<div class="row"><a href="${url}" target="_blank" rel="noopener">${UI.esc(b.name)}</a> <input class="field" value="${url}" readonly style="flex:1"> <button class="neon-btn copy-link" data-url="${url}">Copy</button></div>`;
+      }).join("");
+    }
+    $("links").addEventListener("click", (e) => {
+      if (e.target.classList.contains("copy-link")) navigator.clipboard.writeText(e.target.dataset.url);
+    });
 
     function updateTimerControls() {
-      const startBtn = document.getElementById("start-trading");
-      const pauseBtn = document.getElementById("pause-timer");
-      const resumeBtn = document.getElementById("resume-timer");
-      const minutes = document.getElementById("timer-minutes");
-      if (!startBtn || !state) return;
-      // Hide Start (and the minutes input) once a timer is running or paused,
-      // and keep it hidden after close until the next trading day.
+      // Start (and its minutes input) shows only before the day's clock starts.
       const hideStart = state.phase !== "trading" || !!state.timerEnd || !!state.timerPaused;
-      const running = state.phase === "trading" && !!state.timerEnd && !state.timerPaused;
+      const runningNow = state.phase === "trading" && !!state.timerEnd && !state.timerPaused;
       const paused = state.phase === "trading" && !!state.timerPaused;
-      startBtn.style.display = hideStart ? "none" : "";
-      if (minutes) minutes.style.display = hideStart ? "none" : "";
-      const label = minutes && minutes.previousElementSibling;
-      if (label && label.tagName === "LABEL") label.style.display = hideStart ? "none" : "";
-      pauseBtn.style.display = running ? "" : "none";
-      resumeBtn.style.display = paused ? "" : "none";
+      const minutes = $("timer-minutes");
+      $("start-trading").style.display = hideStart ? "none" : "";
+      minutes.style.display = hideStart ? "none" : "";
+      if (minutes.previousElementSibling?.tagName === "LABEL") minutes.previousElementSibling.style.display = hideStart ? "none" : "";
+      $("pause-timer").style.display = runningNow ? "" : "none";
+      $("resume-timer").style.display = paused ? "" : "none";
     }
 
-    function inGameClock(tick) {
-      const totalMin = 9 * 60 + 30 + (Number(tick) || 0) * 5;
-      let h = Math.floor(totalMin / 60);
-      const m = totalMin % 60;
-      const ampm = h >= 12 ? "PM" : "AM";
-      h = h % 12 || 12;
-      return String(h).padStart(2, "0") + ":" + String(m).padStart(2, "0") + " " + ampm;
-    }
-
-    function updateCountdown() {
-      const el = document.getElementById("countdown");
-      const tickEl = document.getElementById("tick-ind");
-      if (!el || !state) return;
+    function updateCountdown(now) {
+      if (!state) return;
       updateTimerControls();
-      const tick = state.tick || 0;
-      if (tickEl) tickEl.textContent = "Tick: " + tick;
-      // After-hours clock: advance from 16:00 toward 09:30 next day
-      if (state.afterHoursEnd && state.afterHoursStart && state.phase === "closed") {
-        const elapsed = Date.now() - state.afterHoursStart;
-        const dur = state.afterHoursDurationMs || 1;
-        const progress = Math.min(1, Math.max(0, elapsed / dur));
-        // 16:00 to 09:30 next = 17.5 hours = 1050 minutes
-        const nightMinutes = 17.5 * 60;
-        const advanced = progress * nightMinutes;
-        const totalMin = 16 * 60 + advanced;
-        let h = Math.floor(totalMin / 60) % 24;
-        const m = Math.floor(totalMin % 60);
-        const ampm = h >= 12 ? "PM" : "AM";
-        const hh = h % 12 || 12;
-        const timeStr = String(hh).padStart(2, "0") + ":" + String(m).padStart(2, "0") + " " + ampm;
-        const remain = Math.max(0, state.afterHoursEnd - Date.now());
-        const remainStr = Math.ceil(remain / 1000) + "s";
-        el.textContent = timeStr + " (after hours, " + remainStr + ")";
-        el.className = "countdown";
-        return;
-      }
-      if (state.phase === "closed") { el.textContent = "closed"; el.className = "countdown"; return; }
-      if (state.timerPaused) {
-        el.textContent = inGameClock(tick) + " paused";
-        el.className = "countdown";
-        return;
-      }
-      if (!state.timerEnd) { el.textContent = "—"; el.className = "countdown"; return; }
-      el.textContent = inGameClock(tick);
+      $("tick-ind").textContent = "Tick: " + (state.tick || 0);
+      const el = $("countdown");
+      el.textContent = UI.marketClockText(state, now);
       el.className = "countdown";
     }
 
-    let busy = false;
-    let matching = false;
-    let matchDirty = false;
-
-    async function writeState() {
-      await set(ref(db, "sessions/" + sessionId), E.clean(state));
+    // ---------------------------------------------------------------- reserve-plan controls
+    // The Banks-section inputs are the source of truth for gameParams: they are
+    // copied into state before every plan generation and day advance.
+    function syncParamsFromControls(s) {
+      const num = (id, fallback) => {
+        const v = parseFloat($(id)?.value);
+        return isFinite(v) ? v : fallback;
+      };
+      s.gameParams = {
+        kSticky: num("param-k-sticky", 0.05),
+        kVolatile: num("param-k-volatile", 0.28),
+        fixedCushion: num("param-cushion", 1.5),
+        volStep: num("param-volstep", 0.8),
+        volProb: num("param-volprob", 0.35),
+        fractionShort: num("param-fraction-short", 0.40),
+        clustering: $("param-clustering") ? $("param-clustering").checked : true,
+      };
     }
 
-    // Fill any crossed orders and persist only what the fill changes:
-    // the orders, the new trades, and the two banks' balance sheets.
-    async function pumpMatches() {
-      if (matching) return;
-      matching = true;
-      try {
-        while (matchDirty) {
-          matchDirty = false;
-          if (!state || state.phase !== "trading" || !E.hasCross(state)) break;
-          const before = E.clean(state);
-          const working = E.normalize(before);
-          const fills = E.matchOrders(working);
-          const ordersChanged = JSON.stringify(working.orders) !== JSON.stringify(before.orders);
-          if (!fills.length && !ordersChanged) break;
-
-          const patch = {};
-          for (const [id, o] of Object.entries(working.orders)) {
-            const prev = before.orders[id];
-            // Always persist remaining/filled/status changes so a partial fill
-            // cannot be re-filled at the original size.
-            const changed = !prev
-              || o.remaining !== prev.remaining
-              || o.filled !== prev.filled
-              || o.status !== prev.status
-              || JSON.stringify(o) !== JSON.stringify(prev);
-            if (changed) patch["orders/" + id] = o;
-          }
-          for (const [id, t] of Object.entries(working.trades)) {
-            if (!before.trades[id]) patch["trades/" + id] = t;
-          }
-          for (const [stub, b] of Object.entries(working.banks)) {
-            if (JSON.stringify(b) !== JSON.stringify(before.banks[stub])) patch["banks/" + stub] = b;
-          }
-          if (Object.keys(patch).length) {
-            await update(ref(db, "sessions/" + sessionId), patch);
-          }
-          // Apply locally so the tape and sheets update before the echo arrives.
-          state = working;
-          render();
-        }
-      } catch (e) {
-        setStatus(explainError(e), "err");
-      } finally {
-        matching = false;
-        if (matchDirty) pumpMatches();
-      }
+    function syncControlsFromState() {
+      const gp = state.gameParams;
+      syncInput("param-k-sticky", gp.kSticky);
+      syncInput("param-k-volatile", gp.kVolatile);
+      syncInput("param-cushion", gp.fixedCushion);
+      syncInput("param-volstep", gp.volStep);
+      syncInput("param-volprob", gp.volProb);
+      syncInput("param-fraction-short", gp.fractionShort);
+      const cl = $("param-clustering");
+      if (cl && document.activeElement !== cl && typeof gp.clustering === "boolean") cl.checked = gp.clustering;
+      const vis = $("order-book-visible");
+      if (vis && document.activeElement !== vis) vis.checked = state.orderBookVisible !== false;
     }
 
-    async function closeNow(reason) {
-      if (!state || state.phase === "closed" || busy) return;
-      busy = true;
-      try {
-        // Settle any remaining crossed orders that were initiated before close
-        if (E.hasCross(state)) {
-          E.matchOrders(state);
-        }
-        state.closedBy = reason;
-        E.closeMarket(state);
-        await writeState();
-      } finally { busy = false; }
+    // Shortfall % and Planned Free Cash: where banks finish vs target if idle.
+    function updatePlanIndicators() {
+      const vec = Object.keys(state.banks).map((stub) => E.plannedGap(state, stub));
+      const n = vec.length;
+      const total = vec.reduce((a, v) => a + v, 0);
+      $("ind-shortfall-pct").textContent = n ? (vec.filter((v) => v < 0).length / n * 100).toFixed(1) + "%" : "—";
+      $("ind-planned-free-cash").textContent = n ? (total >= 0 ? "+" : "") + total.toFixed(2) + "B" : "—";
+      $("ind-bank-count").textContent = String(n);
+      $("banks-summary-count").textContent = n ? "(" + n + ")" : "";
     }
 
-    function pumpTimers() {
-      updateCountdown();
-      if (!state) return;
-
-      // After-hours timer check (continuous mode). Must run even when market is closed,
-      // otherwise continuous games stall after the first trading day.
-      if (state.afterHoursEnd && Date.now() >= state.afterHoursEnd && !busy) {
-        startNextContinuousTradingDay();
+    // Redraws every plan from tick 0, so it is refused while a day's clock is
+    // running (flows for ticks already past would never be applied).
+    $("recalc-plans").addEventListener("click", () => {
+      if (state && E.dayRunning(state)) {
+        alert("The trading day is in progress. Recalculate after the close (it applies to the next trading day).");
+        return;
       }
-
-      if (state.phase !== "trading" || !state.timerEnd || state.timerPaused) return;
-      const elapsed = Date.now() - (state.timerStart || Date.now());
-      const tickMs = (state.timerDurationMs || 1) / 78;
-      let newTick = Math.floor(elapsed / tickMs);
-      newTick = Math.max(0, Math.min(78, newTick));
-      if (newTick !== state.tick) {
-        const oldTick = state.tick || 0;
-        state.tick = newTick;
-        // Apply any pre-computed cash-flow jumps for all ticks in (oldTick, newTick]
-        // so lagged intervals do not skip intermediate flows.
-        let changed = false;
-        if (state.reservePlans) {
-          for (const [stub, plan] of Object.entries(state.reservePlans)) {
-            const b = state.banks[stub];
-            if (!b || !plan.jumps) continue;
-            for (const j of plan.jumps) {
-              if (j.tick > oldTick && j.tick <= newTick && !j.applied) {
-                b.cash = E.r6((b.cash || 0) + j.amount);
-                j.applied = true;
-                if (!plan.tape) plan.tape = [];
-                plan.tape.push({ tick: j.tick, amount: j.amount, note: j.note, ts: Date.now() });
-                changed = true;
-              }
-            }
-          }
-        }
-        // Single atomic update: include banks and reservePlans only when jumps were applied.
-        const payload = { tick: newTick };
-        if (changed) {
-          payload.banks = state.banks;
-          payload.reservePlans = state.reservePlans;
-        }
-        update(ref(db, "sessions/" + sessionId), payload);
-      }
-      if (Date.now() >= state.timerEnd && !matching) {
-        if (state.continuousActive && state.gameMode === "continuous") {
-          handleContinuousEndOfDay();
-        } else {
-          closeNow("timer");
-        }
-      }
-    }
-
-    setInterval(pumpTimers, 250);
-
-    // Background tabs throttle setInterval. When the instructor tab becomes visible again,
-    // immediately catch up on any elapsed wall-clock time (ticks, end-of-day, after-hours).
-    document.addEventListener("visibilitychange", () => {
-      if (!document.hidden) pumpTimers();
+      commit((s) => {
+        syncParamsFromControls(s);
+        E.generateReservePlans(s, Math.random, true);
+      });
     });
 
-    async function handleContinuousEndOfDay() {
-      if (!state || busy) return;
-      busy = true;
-      try {
-        // Close the current trading day
-        if (E.hasCross(state)) E.matchOrders(state);
-        state.closedBy = "timer";
-        E.closeMarket(state);
-        // Advance (interest, unwind, curve drift, new plans, day++)
-        syncParamsFromControls();
-        E.advanceDay(state);
-        const finished = state.continuousCurrentSession;
-        const total = state.continuousTotalSessions;
-        if (finished >= total) {
-          // Last session complete
-          state.continuousActive = false;
-          state.phase = "closed";
-          // Find winner by highest bonusYTD
-          let best = null;
-          for (const b of Object.values(state.banks)) {
-            const ytd = b.bonusYTD || 0;
-            if (!best || ytd > best.bonusYTD) best = { name: b.name, bonusYTD: ytd };
-          }
-          state.winner = best;
-          state.afterHoursEnd = null;
-          state.afterHoursStart = null;
-          setStatus("Continuous game complete. " + (best ? `Winner: ${best.name}` : "No banks."));
-        } else {
-          // Start after-hours before next trading day
-          state.phase = "closed";
-          state.afterHoursStart = Date.now();
-          state.afterHoursDurationMs = state.continuousAfterHoursMs;
-          state.afterHoursEnd = state.afterHoursStart + state.continuousAfterHoursMs;
-          state.tick = 0;
-          state.timerEnd = null;
-          state.timerStart = null;
-          state.timerDurationMs = null;
-        }
-        await writeState();
-        updateModeUI();
-      } finally { busy = false; }
-    }
+    $("order-book-visible").addEventListener("change", (e) => commit((s) => { s.orderBookVisible = e.target.checked; }));
 
-    async function startNextContinuousTradingDay() {
-      if (!state || busy || !state.continuousActive) return;
-      busy = true;
-      try {
-        state.phase = "trading";
-        state.afterHoursEnd = null;
-        state.afterHoursStart = null;
-        state.afterHoursDurationMs = null;
-        const durationMs = state.tradingDurationMs || (5 * 60 * 1000);
-        state.timerStart = Date.now();
-        state.timerDurationMs = durationMs;
-        state.timerEnd = state.timerStart + durationMs;
-        state.tick = 0;
-        state.timerPaused = false;
-        state.timerRemainingMs = null;
-        state.continuousCurrentSession = (state.continuousCurrentSession || 1) + 1;
-        // Plans were already regenerated by advanceDay
-        await writeState();
-        updateModeUI();
-      } finally { busy = false; }
+    // ---------------------------------------------------------------- game mode
+    const gameModeEl = $("game-mode");
+    function updateModeUI() {
+      const mode = state.gameMode || "instructor-driven";
+      if (document.activeElement !== gameModeEl) gameModeEl.value = mode;
+      $("continuous-inputs").style.display = mode === "continuous" ? "" : "none";
+      const st = $("continuous-status");
+      if (state.continuousActive) {
+        st.style.display = "";
+        st.textContent = `Continuous mode: session ${state.continuousCurrentSession || 1} of ${state.continuousTotalSessions || 1}`;
+      } else if (state.winner) {
+        st.style.display = "";
+        st.textContent = `Game complete. Winner: ${state.winner.name} (${UI.fmtBonus(state.winner.bonusYTD)} YTD)`;
+      } else {
+        st.style.display = "none";
+      }
     }
+    gameModeEl.addEventListener("change", () => commit((s) => { s.gameMode = gameModeEl.value; }));
 
-    document.getElementById("add-bank").onclick = async () => {
-      // No joining mid-session: only allow when no trading day is actively running
-      // (timer not started for the current day, or market closed / between days).
-      if (state && state.phase === "trading" && state.timerDurationMs != null) {
+    // ---------------------------------------------------------------- buttons
+    action("add-bank", async () => {
+      if (!state) return;
+      if (E.dayRunning(state)) {
         alert("Cannot add banks while a trading day is in progress. Wait until the market is closed and the next day has been advanced (or before Start Trading is clicked).");
         return;
       }
-      const name = document.getElementById("bank-name").value.trim();
-      if (!name || !state) return;
-      const taken = Object.values(state.banks).some(
-        (b) => (b.name || "").trim().toLowerCase() === name.toLowerCase()
-      );
-      if (taken) {
+      const name = $("bank-name").value.trim();
+      if (!name) return;
+      if (Object.values(state.banks).some((b) => (b.name || "").trim().toLowerCase() === name.toLowerCase())) {
         alert("That bank name is already taken. Please choose a different name.");
         return;
       }
       const stub = "b" + Math.random().toString(36).slice(2, 8);
-      const bank = E.newBank(name, Date.now(), Math.random, state.gameParams || {});
-      state.banks[stub] = bank;
-      // Generate a full plan now so assignedNetCashFlow and the walk exist before trading starts
-      if (!state.reservePlans) state.reservePlans = {};
-      syncParamsFromControls();
-      E.generateReservePlans(state);
-      await update(ref(db, "sessions/" + sessionId), { banks: state.banks, reservePlans: state.reservePlans });
-      document.getElementById("bank-name").value = "";
-    };
-
-    document.getElementById("close-market").onclick = () => closeNow("manual");
-
-    document.getElementById("advance").onclick = async () => {
-      if (!state || busy) return;
-      busy = true;
-      try {
-        syncParamsFromControls();
-        E.advanceDay(state);
-        await writeState();
-      } finally { busy = false; }
-    };
-
-    document.getElementById("reset-day").onclick = async () => {
-      if (!state || busy) return;
-      if (!confirm("Reset to the start of day 1? Banks and balance sheets stay; the book, tape, SOFR, and timer are cleared.")) return;
-      busy = true;
-      try {
-        state.day = 1;
-        state.phase = "trading";
-        state.sofr = null;
-        state.lastSofr = null;
-        state.orders = {};
-        state.trades = {};
-        state.history = {};
-        state.sofrHistory = [];
-        state.shock = null;
-        state.timerEnd = null;
-        state.timerStart = null;
-        state.timerDurationMs = null;
-        state.timerPaused = false;
-        state.timerRemainingMs = null;
-        state.tick = 0;
-        state.closedBy = null;
-        await writeState();
-      } finally { busy = false; }
-    };
-
-    // Controls under the Banks heading are the sole source of truth for plan parameters.
-    function syncParamsFromControls() {
-      if (!state) return;
-      state.gameParams = state.gameParams || {};
-      const num = (id, fallback) => {
-        const el = document.getElementById(id);
-        const v = el ? parseFloat(el.value) : NaN;
-        return isFinite(v) ? v : fallback;
-      };
-      state.gameParams.kSticky = num("param-k-sticky", 0.05);
-      state.gameParams.kVolatile = num("param-k-volatile", 0.28);
-      state.gameParams.fixedCushion = num("param-cushion", 1.5);
-      state.gameParams.volStep = num("param-volstep", 0.8);
-      state.gameParams.volProb = num("param-volprob", 0.35);
-      state.gameParams.fractionShort = num("param-fraction-short", 0.40);
-      const cl = document.getElementById("param-clustering");
-      state.gameParams.clustering = cl ? cl.checked : true;
-      delete state.gameParams.systemSurplus;
-    }
-
-    function computePlannedSurplusShortfallVec() {
-      if (!state) return [];
-      const vec = [];
-      for (const [stub, b] of Object.entries(state.banks || {})) {
-        const plan = state.reservePlans && state.reservePlans[stub];
-        const target = plan && typeof plan.target === "number"
-          ? plan.target
-          : E.calculateTargetReserveBalance(b, state.gameParams || {});
-        const assigned = plan ? (plan.assignedNetCashFlow || 0) : 0;
-        // Planned ending surplus/shortfall vs target if the bank does nothing
-        vec.push(E.r6((b.cash || 0) + assigned - target));
-      }
-      state.plannedSurplusShortfallVec = vec;
-      return vec;
-    }
-
-    function updatePlanIndicators() {
-      const vec = computePlannedSurplusShortfallVec();
-      const n = vec.length;
-      const nShort = vec.filter(v => v < 0).length;
-      const pct = n ? (nShort / n * 100) : 0;
-      const total = vec.reduce((a, v) => a + v, 0);
-      const pctEl = document.getElementById("ind-shortfall-pct");
-      const cashEl = document.getElementById("ind-planned-free-cash");
-      const countEl = document.getElementById("ind-bank-count");
-      const summaryCount = document.getElementById("banks-summary-count");
-      if (pctEl) pctEl.textContent = n ? pct.toFixed(1) + "%" : "—";
-      if (cashEl) cashEl.textContent = n ? ((total >= 0 ? "+" : "") + total.toFixed(2) + "B") : "—";
-      if (countEl) countEl.textContent = String(n);
-      if (summaryCount) summaryCount.textContent = n ? "(" + n + ")" : "";
-    }
-
-    function syncControlsFromState() {
-      if (!state || !state.gameParams) return;
-      const gp = state.gameParams;
-      const set = (id, val) => {
-        const el = document.getElementById(id);
-        if (el && document.activeElement !== el && typeof val === "number") el.value = val;
-      };
-      set("param-k-sticky", gp.kSticky);
-      set("param-k-volatile", gp.kVolatile);
-      set("param-cushion", gp.fixedCushion);
-      set("param-volstep", gp.volStep);
-      set("param-volprob", gp.volProb);
-      set("param-fraction-short", gp.fractionShort);
-      const cl = document.getElementById("param-clustering");
-      if (cl && document.activeElement !== cl && typeof gp.clustering === "boolean") cl.checked = gp.clustering;
-    }
-
-    document.getElementById("recalc-plans")?.addEventListener("click", async () => {
-      if (!state || busy) return;
-      busy = true;
-      try {
-        syncParamsFromControls();
-        E.generateReservePlans(state, Math.random, true);
-        computePlannedSurplusShortfallVec();
-        await writeState();
-      } finally { busy = false; }
-    });
-
-
-    document.getElementById("order-book-visible")?.addEventListener("change", async (e) => {
-      if (!state) return;
-      state.orderBookVisible = e.target.checked;
-      await writeState();
-    });
-
-    // Game mode toggle
-    const gameModeEl = document.getElementById("game-mode");
-    const continuousInputs = document.getElementById("continuous-inputs");
-    const continuousStatus = document.getElementById("continuous-status");
-    function updateModeUI() {
-      const mode = (state && state.gameMode) || "instructor-driven";
-      if (gameModeEl && document.activeElement !== gameModeEl) gameModeEl.value = mode;
-      if (continuousInputs) continuousInputs.style.display = mode === "continuous" ? "" : "none";
-      if (continuousStatus) {
-        if (state && state.continuousActive) {
-          continuousStatus.style.display = "";
-          const sess = state.continuousCurrentSession || 1;
-          const total = state.continuousTotalSessions || 1;
-          continuousStatus.textContent = `Continuous mode: session ${sess} of ${total}`;
-        } else if (state && state.winner) {
-          continuousStatus.style.display = "";
-          continuousStatus.textContent = `Game complete. Winner: ${state.winner.name} ($${(state.winner.bonusYTD * 1000).toLocaleString(undefined,{maximumFractionDigits:0})} YTD)`;
-        } else {
-          continuousStatus.style.display = "none";
-        }
-      }
-    }
-    if (gameModeEl) {
-      gameModeEl.addEventListener("change", async () => {
-        if (!state) return;
-        state.gameMode = gameModeEl.value;
-        updateModeUI();
-        await writeState();
+      await commit((s) => {
+        syncParamsFromControls(s);
+        s.banks[stub] = E.newBank(name, serverNow(), Math.random, s.gameParams, s.curve);
+        E.generateReservePlans(s);   // plans exist before Start Trading
       });
-    }
-    // Sync mode UI from state in render
-    const origRender = render;
-    // We'll call updateModeUI from the existing render via a hook below
+      $("bank-name").value = "";
+    });
 
-    document.getElementById("start-trading").onclick = async () => {
-      if (!state || busy || state.phase !== "trading") return;
-      const mins = parseFloat(document.getElementById("timer-minutes").value);
+    action("close-market", () => commit((s) => E.closeDay(s, "manual", serverNow())));
+
+    action("advance", () => commit((s) => {
+      syncParamsFromControls(s);
+      E.advanceDay(s, serverNow());
+    }));
+
+    action("reset-day", async () => {
+      if (!confirm("Reset to the start of day 1? Banks and balance sheets stay; the book, tape, SOFR, curve history, timer, bonuses and red days are cleared.")) return;
+      await commit(E.resetToDayOne);
+    });
+
+    action("start-trading", async () => {
+      if (!state || state.phase !== "trading") return;
+      const mins = parseFloat($("timer-minutes").value);
       if (!isFinite(mins) || mins <= 0 || mins > 180) return;
-      busy = true;
-      try {
-        const durationMs = mins * 60 * 1000;
-        state.tradingDurationMs = durationMs;
-        state.timerStart = Date.now();
-        state.timerDurationMs = durationMs;
-        state.timerEnd = state.timerStart + durationMs;
-        state.tick = 0;
-        state.timerPaused = false;
-        state.timerRemainingMs = null;
-        // Continuous mode setup
-        const mode = gameModeEl ? gameModeEl.value : (state.gameMode || "instructor-driven");
-        if (mode === "continuous") {
-          const sessions = parseInt(document.getElementById("continuous-sessions")?.value, 10) || 5;
-          const afterMins = parseFloat(document.getElementById("after-hours-minutes")?.value) || 1;
-          state.gameMode = "continuous";
-          state.continuousTotalSessions = Math.max(1, sessions);
-          state.continuousAfterHoursMs = Math.max(1000, afterMins * 60 * 1000);
-          state.continuousCurrentSession = 1;
-          state.continuousActive = true;
-          state.winner = null;
-        } else {
-          state.gameMode = "instructor-driven";
-          state.continuousActive = false;
-        }
-        // Generate the day's reserve plans from the current control values
-        syncParamsFromControls();
-        E.generateReservePlans(state);
-        await writeState();
-        updateModeUI();
-      } finally { busy = false; }
-    };
+      const continuous = gameModeEl.value === "continuous"
+        ? { sessions: parseInt($("continuous-sessions").value, 10) || 5, afterHoursMs: (parseFloat($("after-hours-minutes").value) || 1) * 60 * 1000 }
+        : null;
+      await commit((s) => {
+        syncParamsFromControls(s);
+        E.startTradingDay(s, mins * 60 * 1000, serverNow(), { continuous });
+      });
+    });
 
-    document.getElementById("pause-timer").onclick = async () => {
-      if (!state || busy || !state.timerEnd || state.timerPaused) return;
-      busy = true;
-      try {
-        state.timerRemainingMs = Math.max(0, state.timerEnd - Date.now());
-        state.timerPaused = true;
-        state.timerEnd = null;
-        await writeState();
-      } finally { busy = false; }
-    };
+    action("pause-timer", () => commit((s) => E.pauseTimer(s, serverNow())));
+    action("resume-timer", () => commit((s) => E.resumeTimer(s, serverNow())));
 
-    document.getElementById("resume-timer").onclick = async () => {
-      if (!state || busy || !state.timerPaused) return;
-      busy = true;
-      try {
-        const remaining = state.timerRemainingMs || 0;
-        state.timerEnd = Date.now() + remaining;
-        state.timerStart = Date.now() - (state.timerDurationMs - remaining);
-        state.timerPaused = false;
-        state.timerRemainingMs = null;
-        await writeState();
-      } finally { busy = false; }
-    };
-
-    document.getElementById("update-corridor").onclick = async () => {
-      if (!state || busy) return;
-      const iorb = parseFloat(document.getElementById("iorb").value);
-      const srf = parseFloat(document.getElementById("srf").value);
+    action("update-corridor", async () => {
+      const iorb = parseFloat($("iorb").value);
+      const srf = parseFloat($("srf").value);
       if (!isFinite(iorb) || !isFinite(srf)) return;
-      busy = true;
-      try {
-        state.rates = { iorb, srf };
-        await writeState();
-      } finally { busy = false; }
-    };
+      await commit((s) => { s.rates = { iorb, srf }; });
+    });
 
-    document.getElementById("shock").onclick = async () => {
-      if (!state || busy) return;
-      busy = true;
-      try {
-        E.systemicShock(state, -5, "volatile");
-        await writeState();
-      } finally { busy = false; }
-    };
+    action("shock", () => commit((s) => E.systemicShock(s, -5, "volatile")));
+    action("reroll-cash", () => commit((s) => E.rerollCash(s)));
 
-    document.getElementById("reroll-cash").onclick = async () => {
-      if (!state || busy) return;
-      busy = true;
-      try {
-        E.rerollCash(state);
-        await writeState();
-      } finally { busy = false; }
-    };
-
-    // Situation cards: dropdown + Apply. Engine owns the card list, rates, and shocks.
-    const cardSelect = document.getElementById("card-select");
-    const cardPreview = document.getElementById("card-preview");
-    if (cardSelect && Array.isArray(E.SITUATION_CARDS)) {
-      for (const c of E.SITUATION_CARDS) {
-        const opt = document.createElement("option");
-        opt.value = c.id;
-        opt.textContent = c.title;
-        cardSelect.appendChild(opt);
-      }
-      cardSelect.onchange = () => {
-        const c = E.SITUATION_CARDS.find(x => x.id === cardSelect.value);
-        if (!c) { cardPreview.textContent = "Pick a card to see its story, corridor, and shock shape."; return; }
-        const rates = c.rates ? `IORB ${c.rates.iorb.toFixed(2)}% · SRF ${c.rates.srf.toFixed(2)}%` : "corridor unchanged";
-        cardPreview.textContent = `${c.story} Corridor → ${rates}. ${c.note || ""}`;
-      };
+    // Situation cards: the engine owns the card list, rates, shocks and curve moves.
+    const cardSelect = $("card-select");
+    const cardPreview = $("card-preview");
+    for (const c of E.SITUATION_CARDS) {
+      const opt = document.createElement("option");
+      opt.value = c.id;
+      opt.textContent = c.title;
+      cardSelect.appendChild(opt);
     }
-
-    document.getElementById("apply-card").onclick = async () => {
-      if (!state || busy) return;
-      const id = cardSelect ? cardSelect.value : "";
-      const card = E.SITUATION_CARDS.find(c => c.id === id);
-      if (!card) return;
-      busy = true;
-      try {
-        E.applySituationCard(state, card);
-        const iorbEl = document.getElementById("iorb");
-        const srfEl = document.getElementById("srf");
-        if (iorbEl) iorbEl.value = state.rates.iorb;
-        if (srfEl) srfEl.value = state.rates.srf;
-        await writeState();
-      } finally { busy = false; }
+    cardSelect.onchange = () => {
+      const c = E.SITUATION_CARDS.find((x) => x.id === cardSelect.value);
+      if (!c) { cardPreview.textContent = "Pick a card to see its story, corridor, and shock shape."; return; }
+      const rates = c.rates ? `IORB ${c.rates.iorb.toFixed(2)}% · SRF ${c.rates.srf.toFixed(2)}%` : "corridor unchanged";
+      cardPreview.textContent = `${c.story} Corridor → ${rates}. ${c.note || ""}`;
     };
+    action("apply-card", async () => {
+      const card = E.SITUATION_CARDS.find((c) => c.id === cardSelect.value);
+      if (card) await commit((s) => E.applySituationCard(s, card));
+    });
 
-    // ---- Yield curve controls ----
+    // ---------------------------------------------------------------- yield curve
     function readCurveInputs() {
       const curve = {};
       for (const t of UI.PLOT_TENORS) {
-        const el = document.getElementById("yc-" + t);
-        const v = el ? parseFloat(el.value) : NaN;
-        curve[t] = isFinite(v) ? v : (state?.curve?.[t] ?? E.DEFAULT_CURVE[t]);
+        const v = parseFloat($("yc-" + t)?.value);
+        curve[t] = isFinite(v) ? v : state.curve[t];
       }
       return curve;
     }
-
-    function syncCurveInputs() {
-      if (!state) return;
-      const curve = state.curve || E.DEFAULT_CURVE;
-      for (const t of UI.PLOT_TENORS) {
-        const el = document.getElementById("yc-" + t);
-        if (el && document.activeElement !== el) el.value = curve[t];
-      }
+    function shiftCurve(bps, tenors) {
+      const next = { ...state.curve };
+      for (const t of tenors) next[t] = E.r2(next[t] + bps / 100);
+      return next;
     }
 
-    function drawCurvePlots() {
-      if (!state || typeof Plotly === "undefined") return;
-      const curve = state.curve || E.DEFAULT_CURVE;
-      const tenors = UI.PLOT_TENORS;
-      const ys = tenors.map(t => curve[t]);
-      Plotly.react("curve-2d", [{
-        x: tenors, y: ys, type: "scatter", mode: "lines+markers",
-        line: { color: UI.PLOT_COLOR, width: 2 }, marker: { size: 8 }
-      }], {
-        margin: { t: 20, b: 40, l: 50, r: 20 },
-        xaxis: { title: "Tenor" }, yaxis: { title: "Yield %", tickformat: ".2f" },
-        paper_bgcolor: "rgba(0,0,0,0)", plot_bgcolor: "rgba(0,0,0,0)",
-        font: { color: "#e0e0e0" }
-      }, { responsive: true });
+    action("update-curve", () => commit((s) => E.applyCurve(s, readCurveInputs())));
+    action("parallel-shift", async () => {
+      const bps = parseFloat($("yc-parallel").value) || 0;
+      await commit((s) => E.applyCurve(s, shiftCurve(bps, UI.PLOT_TENORS)));
+    });
+    action("short-shift", async () => {
+      const bps = parseFloat($("yc-short").value) || 0;
+      await commit((s) => E.applyCurve(s, shiftCurve(bps, ["1M", "6M", "1Y"])));
+    });
 
-      const hist = Array.isArray(state.curveHistory) ? state.curveHistory : [];
-      const el3 = document.getElementById("curve-3d");
-      if (!el3) return;
-      if (hist.length < 1) {
-        el3.innerHTML = "<p class='muted small'>Surface appears after the first day is advanced.</p>";
-        return;
-      }
-      // Use numeric indices for x so the surface renders reliably; label with tenor names.
-      const xIdx = tenors.map((_, i) => i);
-      const days = hist.map(h => h.day);
-      const z = hist.map(h => tenors.map(t => Number((h.curve && h.curve[t]) || E.DEFAULT_CURVE[t])));
-      Plotly.react("curve-3d", [{
-        type: "surface",
-        x: xIdx,
-        y: days,
-        z: z,
-        colorscale: UI.PLOT_SURFACE_COLORS,
-        showscale: true
-      }], {
-        margin: { t: 20, b: 40, l: 40, r: 20 },
-        scene: {
-          xaxis: { title: "Tenor", tickvals: xIdx, ticktext: tenors },
-          yaxis: { title: "Day" },
-          zaxis: { title: "Yield %" }
-        },
-        paper_bgcolor: "rgba(0,0,0,0)",
-        font: { color: "#e0e0e0" }
-      }, { responsive: true });
-    }
+    // ---------------------------------------------------------------- session
+    action("new-game", async () => {
+      if (!confirm("Start a new game with the same banks and session? Balance sheets are re-randomized on the latest Treasury curve. Day, book, tape, SOFR, timer, and shocks are cleared.")) return;
+      const published = await UI.fetchPublishedCurve();     // null → restart on the session's starting curve
+      await commit((s) => E.newGame(s, serverNow(), Math.random, published));
+    });
 
-    document.getElementById("update-curve").onclick = async () => {
-      if (!state || busy) return;
-      busy = true;
-      try {
-        E.applyCurve(state, readCurveInputs());
-        await writeState();
-        drawCurvePlots();
-      } finally { busy = false; }
-    };
-
-    document.getElementById("parallel-shift").onclick = async () => {
-      if (!state || busy) return;
-      const bps = parseFloat(document.getElementById("yc-parallel").value) || 0;
-      busy = true;
-      try {
-        const next = {};
-        for (const t of UI.PLOT_TENORS) {
-          const base = (state.curve && state.curve[t]) || E.DEFAULT_CURVE[t];
-          next[t] = E.r2(base + bps / 100);
-        }
-        E.applyCurve(state, next);
-        await writeState();
-        syncCurveInputs();
-        drawCurvePlots();
-      } finally { busy = false; }
-    };
-
-    document.getElementById("short-shift").onclick = async () => {
-      if (!state || busy) return;
-      const bps = parseFloat(document.getElementById("yc-short").value) || 0;
-      busy = true;
-      try {
-        const next = { ...(state.curve || E.DEFAULT_CURVE) };
-        for (const t of ["1M", "6M", "1Y"]) {
-          next[t] = E.r2(next[t] + bps / 100);
-        }
-        E.applyCurve(state, next);
-        await writeState();
-        syncCurveInputs();
-        drawCurvePlots();
-      } finally { busy = false; }
-    };
-
-    document.getElementById("banks").onclick = async (e) => {
-      const btn = e.target.closest(".bs-save");
-      if (!btn || !state || busy) return;
-      const stub = btn.dataset.stub;
-      const bank = state.banks[stub];
-      if (!bank) return;
-      const inputs = document.querySelectorAll(`.bs-edit[data-stub="${stub}"]`);
-      for (const inp of inputs) {
-        const field = inp.dataset.field;
-        const val = parseFloat(inp.value);
-        if (!isFinite(val)) continue;
-        bank[field] = E.r6(val);
-      }
-      busy = true;
-      try {
-        await update(ref(db, "sessions/" + sessionId + "/banks/" + stub), E.clean(bank));
-      } finally { busy = false; }
-    };
-
-    document.getElementById("new-game").onclick = async () => {
-      if (!state || busy) return;
-      if (!confirm("Start a new game with the same banks and session? Balance sheets are re-randomized. Day, book, tape, SOFR, timer, and shocks are cleared.")) return;
-      busy = true;
-      try {
-        E.newGame(state);
-        await writeState();
-      } finally { busy = false; }
-    };
-
-    document.getElementById("end-session").onclick = async () => {
+    action("end-session", async () => {
       if (!sessionId) return;
-      await remove(ref(db, "sessions/" + sessionId));
+      if (!confirm("End this session? It is deleted for everyone and cannot be recovered.")) return;
+      await remove(sessRef);
       location.href = "overnight-clearing.html";
-    };
+    });
 
-    start().catch(e => setStatus(explainError(e), "err"));
-
-    // ---- Load the most recent published Treasury CMT curve on first connect ----
-    // Treasury publishes the daily yield curve after the trading day closes, so
-    // "today" is often empty. We request the current year's CSV (newest-first)
-    // and explicitly pick the row with the latest date.
-    const TENOR_MAP = { "1M": "1 Mo", "6M": "6 Mo", "1Y": "1 Yr", "2Y": "2 Yr", "5Y": "5 Yr", "10Y": "10 Yr" };
-
-    function treasuryCsvUrl() {
-      const year = new Date().getFullYear();
-      return `https://home.treasury.gov/resource-center/data-chart-center/interest-rates/daily-treasury-rates.csv/${year}/all?type=daily_treasury_yield_curve&field_tdr_date_value=${year}&page&_format=csv`;
-    }
-
-    function parseTreasuryDate(s) {
-      // MM/DD/YYYY
-      const m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec((s || "").trim());
-      if (!m) return null;
-      return new Date(+m[3], +m[1] - 1, +m[2]);
-    }
-
-    async function loadMostRecentCurve() {
-      if (!state) return;
-      try {
-        const res = await fetch(treasuryCsvUrl());
-        if (!res.ok) return;
-        const csv = await res.text();
-        const lines = csv.trim().split(/\r?\n/).filter(Boolean);
-        if (lines.length < 2) return;
-        const headers = lines[0].split(",").map(h => h.replace(/^"|"$/g, "").trim());
-        const dateIdx = headers.findIndex(h => h.toLowerCase() === "date");
-        if (dateIdx < 0) return;
-
-        let best = null;
-        let bestDate = null;
-        for (let i = 1; i < lines.length; i++) {
-          const cols = lines[i].split(",").map(c => c.replace(/^"|"$/g, "").trim());
-          const d = parseTreasuryDate(cols[dateIdx]);
-          if (!d || isNaN(d)) continue;
-          if (!bestDate || d > bestDate) {
-            bestDate = d;
-            best = cols;
-          }
-        }
-        if (!best) return;
-
-        const curve = {};
-        for (const [our, their] of Object.entries(TENOR_MAP)) {
-          const idx = headers.indexOf(their);
-          const v = idx >= 0 ? parseFloat(best[idx]) : NaN;
-          curve[our] = isFinite(v) ? v : E.DEFAULT_CURVE[our];
-        }
-        const isDefault = !state.curve || Object.keys(E.DEFAULT_CURVE).every(t =>
-          Math.abs((state.curve[t] || 0) - E.DEFAULT_CURVE[t]) < 0.001
-        );
-        if (isDefault) {
-          E.applyCurve(state, curve);
-          await writeState();
-          syncCurveInputs();
-          drawCurvePlots();
-          const ymd = bestDate.toISOString().slice(0, 10);
-          console.log("Loaded most recent Treasury curve (" + ymd + ")", curve);
-        }
-      } catch (e) {
-        console.warn("Could not load Treasury curve", e);
-      }
-    }
-
-    setTimeout(loadMostRecentCurve, 1200);
+    start().catch((e) => showError(explainError(e)));
 </script>
 </body>
 </html>

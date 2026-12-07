@@ -1,0 +1,8 @@
+{
+  "name": "overnight-browser-test",
+  "private": true,
+  "description": "End-to-end browser test for the Overnight Clearing Desk (see e2e.mjs). Not part of the site.",
+  "type": "module",
+  "scripts": { "test": "node e2e.mjs" },
+  "devDependencies": { "puppeteer-core": "^23.11.1" }
+}

@@ -42,14 +42,15 @@
   <h2>The basic loop</h2>
   <ol>
     <li>Join a session and get a bank.</li>
-    <li>During the trading day, place bids (borrow cash) or offers (lend cash).</li>
+    <li>When the instructor starts the trading day, the market opens: place bids (borrow cash) or offers (lend cash). Before that (“pre-open”) you can study your sheet but not trade.</li>
     <li>Watch your <strong>Reserve shortfall / surplus vs target</strong> move as payments arrive and as you trade.</li>
     <li>At the close, your performance is scored and a leaderboard appears.</li>
     <li>The instructor advances to the next day.</li>
   </ol>
 
   <h2>Reserve shortfall / surplus vs target</h2>
-  <p>Your risk desk sets a <strong>target reserve balance</strong> at the open. Your job is to finish the day at or above that target. The <strong>Reserve shortfall / surplus vs target</strong> line (cash minus target) updates live. You start the day above target.</p>
+  <p>Your risk desk sets a <strong>target reserve balance</strong> at the open; it stays fixed for the day. Your job is to finish the day at or above that target. The <strong>Reserve shortfall / surplus vs target</strong> line (cash minus target) updates live. You start the day above target.</p>
+  <p>During the day, customer payments flow in and out of your bank (see the <strong>cash-flow tape</strong>). Each payment moves your cash and your volatile funding together. About 40% of banks will drift below target by the close if they do nothing; you won’t know in advance whether you are one of them.</p>
 
   <h2>Bonus calculation</h2>
   <p>At the close of each day you earn a bonus based on the economic value your desk created:</p>
@@ -60,7 +61,8 @@
 
 dayBonus = max(0, rawValue) × zoneMultiplier</code></pre>
   <p>Zone multipliers: Green 1.0 · Yellow 0.7 · Orange 0.3 · Red 0.0</p>
-  <p>Your year-to-date bonus is the simple sum of daily bonuses. The leaderboard ranks by that day’s bonus.</p>
+  <p>Your year-to-date bonus is the simple sum of daily bonuses. The leaderboard ranks banks by year-to-date bonus.</p>
+  <p>Your zone is set by your <strong>own</strong> closing cash: the balance after your trades and the day’s payments, before the Fed’s end-of-day funding tops up any shortfall.</p>
 
   <div class="note">
     <strong>Important disclaimer.</strong> This captures the spirit of real treasury compensation (“you are paid for the economic value you create for the bank, subject to risk and control constraints”). It is <em>not</em> a model of any bank’s actual bonus formula. Real compensation decisions are private, discretionary, and involve many factors we do not simulate.
@@ -72,9 +74,9 @@ dayBonus = max(0, rawValue) × zoneMultiplier</code></pre>
   <h2>Zones and getting fired</h2>
   <ul>
     <li><strong>Green</strong> — cash ≥ target. Full bonus.</li>
-    <li><strong>Yellow</strong> — below target but ≥ 50% of target. Multiplier 0.7 + small equity charge.</li>
-    <li><strong>Orange</strong> — below 50% of target but still non-negative. Multiplier 0.3 + larger equity charge + “Supervisory attention”.</li>
-    <li><strong>Red</strong> — negative cash. Bonus zero for the day + overdraft funding.</li>
+    <li><strong>Yellow</strong> — below target but ≥ 50% of target. Multiplier 0.7 + small equity charge ($0.05B, paid out of reserves).</li>
+    <li><strong>Orange</strong> — below 50% of target but still non-negative. Multiplier 0.3 + larger equity charge ($0.15B) + “Supervisory attention”.</li>
+    <li><strong>Red</strong> — negative closing cash. Bonus zero for the day, a formal warning letter on your first red day, and the shortfall is funded by the Fed SRF (or, beyond your free Treasuries, an overdraft at SRF + 100 bp).</li>
   </ul>
   <p>You are <strong>fired</strong> (desk shut down) if <em>any</em> of these occur:</p>
   <ul>
@@ -82,12 +84,13 @@ dayBonus = max(0, rawValue) × zoneMultiplier</code></pre>
     <li>Two red days (total, not necessarily consecutive)</li>
     <li>Equity falls below 5 after charges</li>
   </ul>
-  <p>When fired you cannot trade the next day. The instructor can reinstate you. In a classroom this usually just means you watch a friend’s screen and laugh.</p>
+  <p>When fired you cannot post orders until the instructor reinstates you. That clears your red days and, if your equity fell below 5, recapitalizes it to 5 (a capital injection that also adds to your cash). In a classroom this usually just means you watch a friend’s screen and laugh.</p>
+
+  <h2>Treasuries and the yield curve</h2>
+  <p>Your Treasuries are shown at today’s market value. When yields rise, their value falls (and your free collateral shrinks); when yields fall, it rises. The change since you bought them appears on the <strong>Unrealized gains/losses</strong> line under equity. That line keeps the balance sheet balanced but does <em>not</em> count toward the “equity below 5” firing test: you are judged on liquidity management, not on curve moves the instructor makes.</p>
 
   <h2>Order book visibility</h2>
   <p>The instructor can hide the market-wide order book. When it is hidden you only see your own orders — closer to how the real repo market works (you have to call around).</p>
-
-  <p style="margin-top:40px"><a href="overnight-clearing.html">← back to the desk</a></p>
 
     <p class="back"><a href="overnight-clearing.html">← back to the desk</a></p>
   </main>

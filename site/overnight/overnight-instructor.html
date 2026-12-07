@@ -31,12 +31,22 @@
       <li>Confirm the status bar shows the session is active. Add banks (one per student or team) or let students join themselves with the session ID. Each bank gets a private link.</li>
       <li>Share the private student links (copy from the panel or open them in new tabs).</li>
       <li>Optional: apply a shock, set the corridor (IORB / SRF), or set the timer minutes.</li>
-      <li>Press Start Trading (or Start on the timer). Students can now post bids and offers.</li>
+      <li>Press Start Trading. This opens the market: until then (pre-open) students can't post orders. For an open-ended day, set a long timer and close manually.</li>
       <li>Watch the order book and tape. Crossed orders fill; the book updates live.</li>
       <li>Close the market manually or let the timer reach zero. Both paths close the same way.</li>
       <li>Advance day to accrue overnight interest, reset floating-rate assets, and open the next session.</li>
-      <li>End session when finished (clears the shared state).</li>
+      <li>End session when finished (deletes the shared state for everyone; it asks for confirmation).</li>
     </ol>
+
+    <h2>Good to know</h2>
+    <ul>
+      <li>Your instructor tab runs the game (clock, matching, cash flows). You can switch to slides or other tabs; it keeps running in the background. Don't close it, and keep the laptop awake (lid open; plugged in is safest). If you open the instructor view in two tabs, only one of them runs the game (the status bar says which); the other's buttons still work.</li>
+      <li>A fired bank can't post orders. Click <strong>Reinstate</strong> on its card to let it trade again. This clears its red days and, if its equity is below 5, recapitalizes it to 5 with a cash injection (you'll be asked to confirm).</li>
+      <li>You can edit a bank's lines on its card: type, then <strong>Write</strong> (or <strong>Cancel</strong>). Cards stop refreshing while you edit. Edits keep the sheet balanced: changing a line moves cash by the same amount (changing cash moves volatile funding). Repo lines aren't editable.</li>
+      <li>Games start on the latest real Treasury yield curve (from the site's nightly data); the Yield Curve panel shows its date.</li>
+      <li><strong>Reset to Day 1</strong> keeps balance sheets but clears bonuses, red days and firing; <strong>New Game</strong> also re-draws every balance sheet.</li>
+      <li>Students can join from the lobby at any time; a bank that joins mid-day gets cash flows for the rest of that day.</li>
+    </ul>
   </section>
 
   <section>

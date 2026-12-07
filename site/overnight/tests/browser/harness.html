@@ -1,0 +1,11 @@
+<!DOCTYPE html>
+<!-- Browser-test harness (see e2e.mjs). Not part of the game: the instructor
+     and student pages are loaded into these iframes and share the fake
+     database that fake-db.js keeps on this window. -->
+<html><body style="margin:0">
+<iframe id="host" style="width:1400px;height:900px"></iframe>
+<iframe id="s1" style="width:1200px;height:900px"></iframe>
+<iframe id="s2" style="width:1200px;height:900px"></iframe>
+<iframe id="s3" style="width:1200px;height:900px"></iframe>
+<script>window.__fakeDb = { root: {}, listeners: [], writes: 0, log: [] };</script>
+</body></html>

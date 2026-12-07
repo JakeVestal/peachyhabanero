@@ -29,3 +29,7 @@ Thumbs.db
 # apply-latest-patch.sh leftovers — do not commit
 *.bak-before-patch
 /notes/
+
+# browser-test dependencies (npm install in site/overnight/tests/browser)
+/site/overnight/tests/browser/node_modules/
+/site/overnight/tests/browser/package-lock.json

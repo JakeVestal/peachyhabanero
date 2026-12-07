@@ -1,0 +1,4 @@
+{"generated_at":"2026-12-04T17:06:05Z","stale":false,"error":null,"start":"2026-12-01","end":"2026-12-03",
+ "note":"Test fixture in the shape of site/data/published/yield_curve.json (served by e2e.mjs). The last date has no 5Y print, so the game must use 2026-12-02.",
+ "dates":["2026-12-01","2026-12-02","2026-12-03"],
+ "columns":{"m1":[4.3,4.29,4.29],"m6":[4.52,4.52,4.52],"y1":[4.69,4.72,4.71],"y2":[4.84,4.86,4.86],"y5":[4.89,4.91,null],"y10":[5.06,5.07,5.08]}}
